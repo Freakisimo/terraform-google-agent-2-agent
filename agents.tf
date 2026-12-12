@@ -1,3 +1,8 @@
+# Project metadata used to build deterministic Cloud Run v2 service URLs without resource cycles
+data "google_project" "current" {
+  project_id = var.project_id
+}
+
 # Dedicated Service Account per A2A Agent
 resource "google_service_account" "agent_sa" {
   for_each = var.agents
@@ -31,10 +36,11 @@ resource "google_cloud_run_v2_service" "agent_service" {
   project  = var.project_id
   location = var.region
   name     = "${var.prefix}-${each.key}"
-  ingress  = "INGRESS_TRAFFIC_ALL"
+  ingress  = each.value.ingress
 
   template {
-    service_account = google_service_account.agent_sa[each.key].email
+    service_account                  = google_service_account.agent_sa[each.key].email
+    max_instance_request_concurrency = each.value.concurrency
 
     scaling {
       min_instance_count = each.value.min_instances
@@ -68,7 +74,16 @@ resource "google_cloud_run_v2_service" "agent_service" {
 
       env {
         name  = "A2A_WELL_KNOWN_URI"
-        value = "/.well-known/agent.json"
+        value = each.value.agent_card_path
+      }
+
+      # Optional A2A protocol extension URIs
+      dynamic "env" {
+        for_each = length(each.value.a2a_extensions) > 0 ? [1] : []
+        content {
+          name  = "A2A_EXTENSIONS"
+          value = join(",", each.value.a2a_extensions)
+        }
       }
 
       # Custom user environment variables
@@ -80,12 +95,187 @@ resource "google_cloud_run_v2_service" "agent_service" {
         }
       }
 
-      # Dynamic injection of downstream target agent URLs (for chained workflows)
+      # Dynamic injection of downstream target agent deterministic URLs (avoids self-referential cycle)
       dynamic "env" {
-        for_each = toset(each.value.target_agent_invocations)
+        for_each = toset([
+          for target in each.value.target_agent_invocations : target
+          if contains(keys(var.agents), target)
+        ])
         content {
           name  = "A2A_TARGET_${upper(replace(env.value, "-", "_"))}_URL"
-          value = contains(keys(google_cloud_run_v2_service.agent_service), env.value) ? google_cloud_run_v2_service.agent_service[env.value].uri : ""
+          value = "https://${var.prefix}-${env.value}-${data.google_project.current.number}.${var.region}.run.app"
+        }
+      }
+
+      dynamic "env" {
+        for_each = toset([
+          for target in each.value.target_agent_invocations : target
+          if contains(keys(var.agents), target)
+        ])
+        content {
+          name  = "A2A_TARGET_${upper(replace(env.value, "-", "_"))}_CARD_URL"
+          value = "https://${var.prefix}-${env.value}-${data.google_project.current.number}.${var.region}.run.app${var.agents[env.value].agent_card_path}"
+        }
+      }
+
+      # Shared GCP Project env var when GCP integrations are enabled (avoid duplicate if already in env_vars)
+      dynamic "env" {
+        for_each = (
+          (
+            each.value.integrations.vertex_ai ||
+            each.value.integrations.firestore ||
+            each.value.integrations.observability ||
+            each.value.integrations.application_integration
+          ) && !contains(keys(each.value.env_vars), "GOOGLE_CLOUD_PROJECT")
+        ) ? [1] : []
+        content {
+          name  = "GOOGLE_CLOUD_PROJECT"
+          value = var.project_id
+        }
+      }
+
+      # Vertex AI / Gemini / ADK integration environment variables
+      dynamic "env" {
+        for_each = each.value.integrations.vertex_ai ? [1] : []
+        content {
+          name  = "GOOGLE_CLOUD_LOCATION"
+          value = local.vertex_ai_location
+        }
+      }
+
+      dynamic "env" {
+        for_each = each.value.integrations.vertex_ai ? [1] : []
+        content {
+          name  = "GOOGLE_GENAI_USE_VERTEXAI"
+          value = "true"
+        }
+      }
+
+      # MCP Server integration environment variables
+      dynamic "env" {
+        for_each = {
+          for mcp_name in each.value.integrations.mcp_servers :
+          mcp_name => var.integrations.mcp_servers[mcp_name]
+          if contains(keys(var.integrations.mcp_servers), mcp_name)
+        }
+        content {
+          name  = "A2A_MCP_${upper(replace(env.key, "-", "_"))}_URL"
+          value = env.value.url
+        }
+      }
+
+      dynamic "env" {
+        for_each = {
+          for mcp_name in each.value.integrations.mcp_servers :
+          mcp_name => var.integrations.mcp_servers[mcp_name]
+          if contains(keys(var.integrations.mcp_servers), mcp_name)
+        }
+        content {
+          name  = "A2A_MCP_${upper(replace(env.key, "-", "_"))}_TRANSPORT"
+          value = env.value.transport
+        }
+      }
+
+      dynamic "env" {
+        for_each = {
+          for mcp_name in each.value.integrations.mcp_servers :
+          mcp_name => var.integrations.mcp_servers[mcp_name]
+          if contains(keys(var.integrations.mcp_servers), mcp_name) && var.integrations.mcp_servers[mcp_name].auth_secret_value != null
+        }
+        content {
+          name = "A2A_MCP_${upper(replace(env.key, "-", "_"))}_AUTH_TOKEN"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.mcp_auth_secrets[env.key].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      # External A2A Agent integration environment variables
+      dynamic "env" {
+        for_each = {
+          for ext_name in each.value.integrations.external_a2a_agents :
+          ext_name => var.integrations.external_a2a_agents[ext_name]
+          if contains(keys(var.integrations.external_a2a_agents), ext_name)
+        }
+        content {
+          name  = "A2A_EXTERNAL_${upper(replace(env.key, "-", "_"))}_URL"
+          value = env.value.url
+        }
+      }
+
+      dynamic "env" {
+        for_each = {
+          for ext_name in each.value.integrations.external_a2a_agents :
+          ext_name => var.integrations.external_a2a_agents[ext_name]
+          if contains(keys(var.integrations.external_a2a_agents), ext_name)
+        }
+        content {
+          name  = "A2A_EXTERNAL_${upper(replace(env.key, "-", "_"))}_CARD_URL"
+          value = "${trimsuffix(env.value.url, "/")}${env.value.agent_card_path}"
+        }
+      }
+
+      dynamic "env" {
+        for_each = {
+          for ext_name in each.value.integrations.external_a2a_agents :
+          ext_name => var.integrations.external_a2a_agents[ext_name]
+          if contains(keys(var.integrations.external_a2a_agents), ext_name) && var.integrations.external_a2a_agents[ext_name].auth_secret_value != null
+        }
+        content {
+          name = "A2A_EXTERNAL_${upper(replace(env.key, "-", "_"))}_AUTH_TOKEN"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.external_a2a_auth_secrets[env.key].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      # Cloud Storage Artifacts Bucket integration
+      dynamic "env" {
+        for_each = each.value.integrations.artifacts_storage && local.artifacts_bucket_name != null ? [1] : []
+        content {
+          name  = "A2A_ARTIFACTS_BUCKET"
+          value = local.artifacts_bucket_name
+        }
+      }
+
+      # Firestore state/memory integration
+      dynamic "env" {
+        for_each = each.value.integrations.firestore ? [1] : []
+        content {
+          name  = "A2A_FIRESTORE_ENABLED"
+          value = "true"
+        }
+      }
+
+      # Observability (Cloud Trace / OpenTelemetry) integration
+      dynamic "env" {
+        for_each = each.value.integrations.observability ? [1] : []
+        content {
+          name  = "A2A_OBSERVABILITY_ENABLED"
+          value = "true"
+        }
+      }
+
+      dynamic "env" {
+        for_each = each.value.integrations.observability ? [1] : []
+        content {
+          name  = "OTEL_SERVICE_NAME"
+          value = "${var.prefix}-${each.key}"
+        }
+      }
+
+      # Google Cloud Application Integration
+      dynamic "env" {
+        for_each = each.value.integrations.application_integration ? [1] : []
+        content {
+          name  = "A2A_APP_INTEGRATION_ENABLED"
+          value = "true"
         }
       }
 
@@ -124,7 +314,12 @@ resource "google_cloud_run_v2_service" "agent_service" {
   })
 
   depends_on = [
-    google_project_service.required_services
+    google_project_service.required_services,
+    google_project_service.integration_services,
+    google_secret_manager_secret_iam_member.agent_config_access,
+    google_secret_manager_secret_iam_member.agent_kv_secret_access,
+    google_secret_manager_secret_iam_member.agent_mcp_secret_access,
+    google_secret_manager_secret_iam_member.agent_external_a2a_secret_access
   ]
 }
 

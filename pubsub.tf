@@ -18,6 +18,20 @@ locals {
   pubsub_subscribers_map = {
     for item in local.pubsub_subscribers_list : item.id => item
   }
+
+  pubsub_publishers_list = var.enable_pubsub ? flatten([
+    for agent_name, _ in var.agents : [
+      for topic in var.pubsub_topics : {
+        agent_name = agent_name
+        topic_name = topic.name
+        id         = "${agent_name}-${topic.name}"
+      }
+    ]
+  ]) : []
+
+  pubsub_publishers_map = {
+    for item in local.pubsub_publishers_list : item.id => item
+  }
 }
 
 # Pub/Sub Topics
@@ -67,12 +81,25 @@ resource "google_pubsub_subscription_iam_member" "subscriber_access" {
   member       = "serviceAccount:${google_service_account.agent_sa[each.value.agent_name].email}"
 }
 
-# IAM Permission for Agent Service Accounts to publish events if Pub/Sub is enabled
+# IAM Permission allowing the Push OIDC Service Account to invoke its target Cloud Run agent
+resource "google_cloud_run_v2_service_iam_member" "pubsub_push_invoker" {
+  for_each = toset([
+    for item in local.pubsub_subscribers_list : item.agent_name
+  ])
+
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.agent_service[each.key].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.agent_sa[each.key].email}"
+}
+
+# IAM Permission for Agent Service Accounts to publish events to all configured topics
 resource "google_pubsub_topic_iam_member" "publisher_access" {
-  for_each = var.enable_pubsub ? var.agents : {}
+  for_each = local.pubsub_publishers_map
 
   project = var.project_id
-  topic   = google_pubsub_topic.topics[keys(local.pubsub_topics_map)[0]].name
+  topic   = google_pubsub_topic.topics[each.value.topic_name].name
   role    = "roles/pubsub.publisher"
-  member  = "serviceAccount:${google_service_account.agent_sa[each.key].email}"
+  member  = "serviceAccount:${google_service_account.agent_sa[each.value.agent_name].email}"
 }

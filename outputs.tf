@@ -6,9 +6,9 @@ output "agent_urls" {
 }
 
 output "agent_card_urls" {
-  description = "Map of Agent Card discovery URLs (/.well-known/agent.json) per agent following the A2A spec."
+  description = "Map of Agent Card discovery URLs per agent following the A2A spec."
   value = {
-    for k, v in google_cloud_run_v2_service.agent_service : k => "${v.uri}/.well-known/agent.json"
+    for k, v in google_cloud_run_v2_service.agent_service : k => "${v.uri}${var.agents[k].agent_card_path}"
   }
 }
 
@@ -29,4 +29,29 @@ output "pubsub_topic_ids" {
   value = var.enable_pubsub ? {
     for k, v in google_pubsub_topic.topics : k => v.id
   } : {}
+}
+
+output "artifacts_bucket_name" {
+  description = "Name of the Cloud Storage bucket configured for A2A task artifacts (null if disabled)."
+  value       = local.artifacts_bucket_name
+}
+
+output "configured_mcp_servers" {
+  description = "Map of configured MCP server endpoints and transports."
+  value = {
+    for k, v in var.integrations.mcp_servers : k => {
+      url       = v.url
+      transport = v.transport
+    }
+  }
+}
+
+output "configured_external_a2a_agents" {
+  description = "Map of configured external A2A agent URLs and Agent Card discovery endpoints."
+  value = {
+    for k, v in var.integrations.external_a2a_agents : k => {
+      url            = v.url
+      agent_card_url = "${trimsuffix(v.url, "/")}${v.agent_card_path}"
+    }
+  }
 }
